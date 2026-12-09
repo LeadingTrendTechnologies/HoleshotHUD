@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.25.0
+
+Sign in with Steam or Google inside MyMXB, MXB-Ranked, and CBR.
+
+### Profile
+
+- Steam stays on the OpenID confirm page, the signed-out login form, and the Steam account login pages. The rest of Steam still opens in the browser.
+- Google sign-in opens its own window. The Firebase return at `mxbikes-13bcf.firebaseapp.com/__/auth` stays in the app. Mail and the rest of Google still open in the browser.
+- After you sign in, the page stays where the site sent you.
+
 ## 0.24.2
 
 Startup can skip the GitHub update check. The zip and Setup include the MIT licence and the bundled font licence.

@@ -88,11 +88,34 @@ const BLOCKED_NOTICE_SCRIPT: &str = r##"
     }
     panel.style.display = "flex";
   };
-  const roots = ["cbrservers.com", "steamcommunity.com", "steampowered.com"];
+  const roots = ["cbrservers.com"];
   const hostOk = (host) => {
     const name = String(host || "").replace(/\.$/, "").toLowerCase();
     return roots.some((root) => name === root || name.endsWith("." + root));
   };
+  const steamOpenId = (url) => {
+    if (url.protocol !== "https:") return false;
+    const host = String(url.hostname || "").replace(/\.$/, "").toLowerCase();
+    if (host !== "steamcommunity.com") return false;
+    const path = url.pathname.replace(/\/+$/, "").toLowerCase();
+    return path === "/openid/login" || path.startsWith("/openid/login/") || path === "/openid/loginform" || path.startsWith("/openid/loginform/");
+  };
+  const steamAccountLogin = (url) => {
+    if (url.protocol !== "https:") return false;
+    const host = String(url.hostname || "").replace(/\.$/, "").toLowerCase();
+    const path = url.pathname.replace(/\/+$/, "").toLowerCase();
+    if (host === "login.steampowered.com") return true;
+    const loginHost = host === "steamcommunity.com" || host === "store.steampowered.com" || host === "help.steampowered.com" || host === "checkout.steampowered.com";
+    return loginHost && (path === "/login" || path.startsWith("/login/"));
+  };
+  const googleSignIn = (url) => {
+    if (url.protocol !== "https:") return false;
+    const host = String(url.hostname || "").replace(/\.$/, "").toLowerCase();
+    if (host === "accounts.google.com") return true;
+    const path = url.pathname.replace(/\/+$/, "").toLowerCase();
+    return host === "mxbikes-13bcf.firebaseapp.com" && (path === "/__/auth" || path.startsWith("/__/auth/"));
+  };
+  const openIdReturn = (url) => hostOk(url.hostname) && url.searchParams.get("openid.mode") === "id_res";
   const httpUrl = (raw) => {
     try {
       const url = new URL(raw, location.href);
@@ -106,16 +129,21 @@ const BLOCKED_NOTICE_SCRIPT: &str = r##"
     const link = event.target && event.target.closest && event.target.closest("a[href]");
     if (!link) return;
     const url = httpUrl(link.href);
-    if (!url || hostOk(url.hostname)) return;
+    if (!url || hostOk(url.hostname) || steamOpenId(url) || steamAccountLogin(url) || googleSignIn(url) || openIdReturn(url)) return;
     event.preventDefault();
     event.stopPropagation();
     window.__cbrShowBlocked(url.href);
   }, true);
+  const formTarget = (form, submitter) => {
+    const override = submitter && submitter.getAttribute && submitter.getAttribute("formaction");
+    const action = override || form.getAttribute("action") || location.href;
+    return httpUrl(action);
+  };
   document.addEventListener("submit", (event) => {
     const form = event.target;
-    if (!form || !form.action) return;
-    const url = httpUrl(form.action);
-    if (!url || hostOk(url.hostname)) return;
+    if (!form || form.nodeName !== "FORM") return;
+    const url = formTarget(form, event.submitter);
+    if (!url || hostOk(url.hostname) || steamOpenId(url) || steamAccountLogin(url) || googleSignIn(url) || openIdReturn(url)) return;
     event.preventDefault();
     event.stopPropagation();
     window.__cbrShowBlocked(url.href);
@@ -140,6 +168,8 @@ struct Page {
     #[allow(dead_code)]
     context: WebContext,
     url: String,
+    /// Rider page this view was opened for. In-page sign-in redirects do not replace it.
+    home: String,
     top: i32,
     width: u32,
     height: u32,
@@ -271,6 +301,7 @@ fn show_page(host: HWND, url: &str, top: i32, width: u32, height: u32) {
         if RETURN_RIDER.swap(false, Ordering::Relaxed) {
             if page.view.load_url(url).is_ok() {
                 page.url = url.to_string();
+                page.home = url.to_string();
                 restart_load(page);
             } else {
                 RETURN_RIDER.store(true, Ordering::Relaxed);
@@ -280,9 +311,10 @@ fn show_page(host: HWND, url: &str, top: i32, width: u32, height: u32) {
                 page.url = next;
                 restart_load(page);
             }
-        } else if page.url != url {
+        } else if page.home != url {
             if page.view.load_url(url).is_ok() {
                 page.url = url.to_string();
+                page.home = url.to_string();
                 restart_load(page);
             }
         } else if MANUAL_REFRESH.swap(false, Ordering::Relaxed) && page.view.reload().is_ok() {
@@ -343,6 +375,9 @@ fn create_page(host: HWND, url: &str, top: i32, width: u32, height: u32) -> Resu
             }
         })
         .with_new_window_req_handler(|url, _features| {
+            if super::google_sign_in(&url) {
+                return NewWindowResponse::Allow;
+            }
             if is_http(&url) && url_is_allowed(&url) {
                 if let Ok(mut slot) = POPUP_URL.lock() {
                     *slot = Some(url);
@@ -368,6 +403,7 @@ fn create_page(host: HWND, url: &str, top: i32, width: u32, height: u32) -> Resu
         view,
         context,
         url: url.to_string(),
+        home: url.to_string(),
         top,
         width,
         height,
@@ -423,8 +459,10 @@ fn url_is_allowed(raw: &str) -> bool {
     let host = host.split(':').next().unwrap_or(host);
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     host_is(&host, "cbrservers.com")
-        || host_is(&host, "steamcommunity.com")
-        || host_is(&host, "steampowered.com")
+        || super::steam_openid_login(raw)
+        || super::steam_account_login(raw)
+        || super::google_sign_in(raw)
+        || super::openid_return(raw, "cbrservers.com")
 }
 
 fn host_is(host: &str, root: &str) -> bool {

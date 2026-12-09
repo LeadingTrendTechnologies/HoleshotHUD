@@ -730,6 +730,155 @@ const PRESET_STRIP_H: f32 = 52.0;
 
 const PROFILE_SUBNAV_H: f32 = 44.0;
 
+struct HttpsDoc {
+    host: String,
+    path: String,
+}
+
+fn https_doc(raw: &str) -> Option<HttpsDoc> {
+    let raw = raw.trim();
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let path = path.trim_matches('/');
+    if path.split('/').any(|part| part == "..") {
+        return None;
+    }
+    Some(HttpsDoc {
+        host,
+        path: path.to_ascii_lowercase(),
+    })
+}
+
+/// Steam OpenID confirmation page.
+pub(crate) fn steam_openid_login(raw: &str) -> bool {
+    let Some(doc) = https_doc(raw) else {
+        return false;
+    };
+    if doc.host != "steamcommunity.com" {
+        return false;
+    }
+    doc.path == "openid/login"
+        || doc.path.starts_with("openid/login/")
+        || doc.path == "openid/loginform"
+        || doc.path.starts_with("openid/loginform/")
+}
+
+/// Steam account sign-in, including the page OpenID opens when nobody is signed in.
+pub(crate) fn steam_account_login(raw: &str) -> bool {
+    let Some(doc) = https_doc(raw) else {
+        return false;
+    };
+    if doc.host == "login.steampowered.com" {
+        return true;
+    }
+    let login_host = matches!(
+        doc.host.as_str(),
+        "steamcommunity.com" | "store.steampowered.com" | "help.steampowered.com" | "checkout.steampowered.com"
+    );
+    login_host && (doc.path == "login" || doc.path.starts_with("login/"))
+}
+
+/// Google account sign-in, OAuth consent, and this app's Firebase auth callback.
+/// Mail and the rest of Google stay out.
+pub(crate) fn google_sign_in(raw: &str) -> bool {
+    let Some(doc) = https_doc(raw) else {
+        return false;
+    };
+    if doc.host == "accounts.google.com" {
+        return true;
+    }
+    doc.host == "mxbikes-13bcf.firebaseapp.com"
+        && (doc.path == "__/auth" || doc.path.starts_with("__/auth/"))
+}
+
+/// Steam's OpenID reply, back on the site. `openid.claimed_id` inside the query
+/// points at `/openid/id/…` and is not a separate navigation.
+pub(crate) fn openid_return(raw: &str, site_root: &str) -> bool {
+    let raw = raw.trim();
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let before_query = rest.split(['?', '#']).next().unwrap_or("");
+    let host = before_query.split('/').next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host != site_root && !host.ends_with(&format!(".{site_root}")) {
+        return false;
+    }
+    let Some((_, after_question)) = rest.split_once('?') else {
+        return false;
+    };
+    let query = after_question.split('#').next().unwrap_or("");
+    query.split('&').any(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        key.eq_ignore_ascii_case("openid.mode") && value.eq_ignore_ascii_case("id_res")
+    })
+}
+
+#[cfg(test)]
+mod openid_tests {
+    use super::{google_sign_in, openid_return, steam_account_login, steam_openid_login};
+
+    #[test]
+    fn steam_login_path_only() {
+        assert!(steam_openid_login(
+            "https://steamcommunity.com/openid/login?openid.mode=checkid_setup"
+        ));
+        assert!(steam_openid_login(
+            "https://steamcommunity.com/openid/loginform/?goto=%2Fopenid%2Flogin"
+        ));
+        assert!(!steam_openid_login(
+            "https://steamcommunity.com/openid/id/76561198000000000"
+        ));
+        assert!(!steam_openid_login("http://steamcommunity.com/openid/login"));
+        assert!(steam_account_login(
+            "https://steamcommunity.com/login/home/?goto=%2Fopenid%2Flogin"
+        ));
+        assert!(steam_account_login(
+            "https://login.steampowered.com/jwt/finalizelogin"
+        ));
+        assert!(!steam_account_login(
+            "https://steamcommunity.com/profiles/76561198000000000"
+        ));
+        assert!(!steam_account_login("https://store.steampowered.com/"));
+        assert!(google_sign_in(
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=x"
+        ));
+        assert!(google_sign_in(
+            "https://accounts.google.com/v3/signin/identifier"
+        ));
+        assert!(google_sign_in(
+            "https://mxbikes-13bcf.firebaseapp.com/__/auth/handler?apiKey=x"
+        ));
+        assert!(!google_sign_in("https://mxbikes-13bcf.firebaseapp.com/"));
+        assert!(!google_sign_in(
+            "https://other.firebaseapp.com/__/auth/handler"
+        ));
+        assert!(!google_sign_in("https://myaccount.google.com/"));
+        assert!(!google_sign_in("https://mail.google.com/"));
+        assert!(!google_sign_in("http://accounts.google.com/"));
+    }
+
+    #[test]
+    fn ranked_signin_return_is_allowed() {
+        let url = "https://mxb-ranked.com/signin-steam?state=abc&openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0&openid.mode=id_res&openid.op_endpoint=https%3A%2F%2Fsteamcommunity.com%2Fopenid%2Flogin&openid.claimed_id=https%3A%2F%2Fsteamcommunity.com%2Fopenid%2Fid%2F76561198000000000&openid.identity=https%3A%2F%2Fsteamcommunity.com%2Fopenid%2Fid%2F76561198000000000&openid.return_to=https%3A%2F%2Fmxb-ranked.com%2Fsignin-steam%3Fstate%3Dabc";
+        assert!(openid_return(url, "mxb-ranked.com"));
+        assert!(!steam_openid_login(url));
+        assert!(!openid_return(url, "mymxb.com"));
+    }
+}
+
 const UPDATE_BANNER_H: f32 = 46.0;
 
 const UPDATE_BANNER_H_ADMIN: f32 = 64.0;
